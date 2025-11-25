@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Focus Reading Timer</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        /* Custom styles for the app's aesthetic */
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f9fc; /* Light background */
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+            padding: 20px;
+        }
+        .card {
+            background: #ffffff;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.1);
+            max-width: 400px;
+            width: 100%;
+        }
+        .btn-primary {
+            transition: all 0.2s ease-in-out;
+            box-shadow: 0 4px 6px rgba(50, 50, 93, 0.11), 0 1px 3px rgba(0, 0, 0, 0.08);
+        }
+        .btn-primary:hover {
+            transform: translateY(-1px);
+            box-shadow: 0 7px 14px rgba(50, 50, 93, 0.1), 0 3px 6px rgba(0, 0, 0, 0.08);
+        }
+        .input-style {
+            transition: border-color 0.2s;
+        }
+        .input-style:focus {
+            border-color: #3b82f6; /* Tailwind blue-500 */
+            box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.2);
+        }
+    </style>
+</head>
+<body>
+
+<div id="app" class="card p-6 md:p-8 rounded-xl">
+    <h1 class="text-3xl font-extrabold text-gray-800 mb-4 text-center">
+        📖 Reading Break Reminder
+    </h1>
+    <p class="text-gray-500 mb-6 text-center">
+        Set an interval in minutes to get a voice reminder to take a reading break.
+    </p>
+
+    <div class="space-y-4">
+        <div>
+            <label for="interval" class="block text-sm font-medium text-gray-700 mb-1">
+                Reminder Interval (Minutes)
+            </label>
+            <input type="number" id="interval" value="30" min="1" class="input-style w-full p-3 border border-gray-300 rounded-lg focus:outline-none" required>
+        </div>
+
+        <button id="toggleButton"
+                class="btn-primary w-full py-3 rounded-lg font-semibold text-white bg-green-600 hover:bg-green-700 disabled:bg-gray-400">
+            Start Reading Timer
+        </button>
+
+        <div id="statusMessage" class="text-center p-3 rounded-lg text-sm transition duration-300">
+            Ready to start!
+        </div>
+
+        <div id="loadingIndicator" class="hidden text-center text-blue-500 font-medium">
+            <svg class="animate-spin h-5 w-5 text-blue-500 inline-block mr-2" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+            </svg>
+            Generating voice reminder...
+        </div>
+    </div>
+</div>
+
+<script type="module">
+    // --- Firebase Initialization (Mandatory Boilerplate) ---
+    // Although we are not using Firestore, the Firebase setup is required in this environment.
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    setLogLevel('Debug');
+    const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+    let db, auth;
+    let userId;
+
+    const initFirebase = async () => {
+        try {
+            const app = initializeApp(firebaseConfig);
+            auth = getAuth(app);
+
+            if (typeof __initial_auth_token !== 'undefined') {
+                await signInWithCustomToken(auth, __initial_auth_token);
+            } else {
+                await signInAnonymously(auth);
+            }
+            userId = auth.currentUser?.uid || 'anonymous';
+            console.log('Firebase initialized and user signed in:', userId);
+        } catch (error) {
+            console.error("Firebase initialization or sign-in failed:", error);
+        }
+    };
+
+    // Initialize Firebase as soon as the script runs
+    initFirebase();
+    // --------------------------------------------------------
+
+    // --- Core Application Logic & TTS Utilities ---
+
+    const intervalInput = document.getElementById('interval');
+    const toggleButton = document.getElementById('toggleButton');
+    const statusMessage = document.getElementById('statusMessage');
+    const loadingIndicator = document.getElementById('loadingIndicator');
+
+    let timerIntervalId = null;
+    let isRunning = false;
+    let reminderAudioUrl = null; // Stores the object URL for the pre-generated audio
+
+    const apiKey = ""; // Canvas environment provides the key if left empty
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`;
+
+    /** Converts base64 PCM data to an ArrayBuffer. */
+    const base64ToArrayBuffer = (base64) => {
+        const binaryString = atob(base64);
+        const len = binaryString.length;
+        const bytes = new Uint8Array(len);
+        for (let i = 0; i < len; i++) {
+            bytes[i] = binaryString.charCodeAt(i);
+        }
+        return bytes.buffer;
+    };
+
+    /** Converts PCM 16-bit audio data buffer into a playable WAV Blob. */
+    const pcmToWav = (pcm16, sampleRate) => {
+        const numChannels = 1;
+        const sampleSize = 2; // 16-bit
+        const byteRate = sampleRate * numChannels * sampleSize;
+
+        const buffer = new ArrayBuffer(44 + pcm16.length * 2);
+        const view = new DataView(buffer);
+        let offset = 0;
+
+        // RIFF chunk
+        view.setUint32(offset, 0x52494646, false); // "RIFF"
+        offset += 4;
+        view.setUint32(offset, 36 + pcm16.length * 2, true); // ChunkSize
+        offset += 4;
+        view.setUint32(offset, 0x57415645, false); // "WAVE"
+        offset += 4;
+
+        // FMT sub-chunk
+        view.setUint32(offset, 0x666d7420, false); // "fmt "
+        offset += 4;
+        view.setUint32(offset, 16, true); // Subchunk1Size (16 for PCM)
+        offset += 4;
+        view.setUint16(offset, 1, true); // AudioFormat (1 for PCM)
+        offset += 2;
+        view.setUint16(offset, numChannels, true);
+        offset += 2;
+        view.setUint32(offset, sampleRate, true);
+        offset += 4;
+        view.setUint32(offset, byteRate, true);
+        offset += 4;
+        view.setUint16(offset, numChannels * sampleSize, true); // BlockAlign
+        offset += 2;
+        view.setUint16(offset, 8 * sampleSize, true); // BitsPerSample (16)
+        offset += 2;
+
+        // Data sub-chunk
+        view.setUint32(offset, 0x64617461, false); // "data"
+        offset += 4;
+        view.setUint32(offset, pcm16.length * 2, true); // Subchunk2Size
+        offset += 4;
+
+        // Write PCM data
+        for (let i = 0; i < pcm16.length; i++) {
+            view.setInt16(offset, pcm16[i], true);
+            offset += 2;
+        }
+
+        return new Blob([view], { type: 'audio/wav' });
+    };
+
+    /** Fetches the TTS audio from the Gemini API and prepares it for playback. */
+    const preGenerateAudio = async (retries = 3) => {
+        loadingIndicator.classList.remove('hidden');
+        toggleButton.disabled = true;
+
+        const userText = "Time to read! Take a break and focus on your book.";
+        const payload = {
+            contents: [{ parts: [{ text: userText }] }],
+            generationConfig: {
+                responseModalities: ["AUDIO"],
+                speechConfig: {
+                    voiceConfig: {
+                        prebuiltVoiceConfig: { voiceName: "Puck" } // Upbeat voice
+                    }
+                }
+            },
+            model: "gemini-2.5-flash-preview-tts"
+        };
+
+        try {
+            const response = await fetch(apiUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+
+            const result = await response.json();
+            const part = result?.candidates?.[0]?.content?.parts?.[0];
+            const audioData = part?.inlineData?.data;
+            const mimeType = part?.inlineData?.mimeType;
+
+            if (audioData && mimeType && mimeType.startsWith("audio/L16")) {
+                const sampleRateMatch = mimeType.match(/rate=(\d+)/);
+                const sampleRate = sampleRateMatch ? parseInt(sampleRateMatch[1], 10) : 16000;
+
+                const pcmData = base64ToArrayBuffer(audioData);
+                const pcm16 = new Int16Array(pcmData);
+
+                const wavBlob = pcmToWav(pcm16, sampleRate);
+                reminderAudioUrl = URL.createObjectURL(wavBlob);
+
+                statusMessage.innerHTML = 'Voice reminder loaded successfully. Press "Start"!';
+                statusMessage.className = 'text-center p-3 rounded-lg text-sm bg-blue-100 text-blue-800';
+            } else {
+                throw new Error("Invalid audio data received from API.");
+            }
+        } catch (error) {
+            console.error("TTS API call failed:", error);
+            if (retries > 0) {
+                console.log(`Retrying... ${retries} attempts left.`);
+                await new Promise(resolve => setTimeout(resolve, 1000 * (4 - retries)));
+                await preGenerateAudio(retries - 1);
+            } else {
+                statusMessage.innerHTML = 'Error loading voice. Timer will run without sound.';
+                statusMessage.className = 'text-center p-3 rounded-lg text-sm bg-red-100 text-red-800';
+            }
+        } finally {
+            loadingIndicator.classList.add('hidden');
+            toggleButton.disabled = false;
+        }
+    };
+
+    /** Plays the pre-generated audio. */
+    const playReminder = () => {
+        if (reminderAudioUrl) {
+            const audio = new Audio(reminderAudioUrl);
+            audio.play().catch(e => console.error("Audio playback failed (usually due to user interaction required first):", e));
+        }
+        // Use a simple, visible notification as a fallback/redundancy
+        const time = new Date().toLocaleTimeString();
+        statusMessage.innerHTML = `<span class="font-bold">⏰ REMINDER (${time}):</span> Time to read! Focus on your book.`;
+        statusMessage.className = 'text-center p-3 rounded-lg text-sm bg-yellow-100 text-yellow-800 animate-pulse';
+    };
+
+    /** Starts the timer interval. */
+    const startTimer = () => {
+        const minutes = parseFloat(intervalInput.value);
+        if (isNaN(minutes) || minutes <= 0) {
+            statusMessage.innerHTML = 'Please enter a valid interval (minutes > 0).';
+            statusMessage.className = 'text-center p-3 rounded-lg text-sm bg-red-100 text-red-800';
+            return;
+        }
+
+        const intervalMs = minutes * 60 * 1000;
+
+        timerIntervalId = setInterval(() => {
+            playReminder();
+            // Reset the status message after a short pause
+            setTimeout(() => {
+                statusMessage.innerHTML = `Running. Next reminder in ${minutes} minutes.`;
+                statusMessage.className = 'text-center p-3 rounded-lg text-sm bg-green-100 text-green-800';
+            }, 5000);
+        }, intervalMs);
+
+        isRunning = true;
+        toggleButton.textContent = 'Stop Timer';
+        toggleButton.classList.remove('bg-green-600', 'hover:bg-green-700');
+        toggleButton.classList.add('bg-red-600', 'hover:bg-red-700');
+        intervalInput.disabled = true;
+        statusMessage.innerHTML = `Timer started! Next reminder in ${minutes} minutes.`;
+        statusMessage.className = 'text-center p-3 rounded-lg text-sm bg-green-100 text-green-800';
+    };
+
+    /** Stops the timer interval. */
+    const stopTimer = () => {
+        clearInterval(timerIntervalId);
+        timerIntervalId = null;
+        isRunning = false;
+
+        toggleButton.textContent = 'Start Reading Timer';
+        toggleButton.classList.remove('bg-red-600', 'hover:bg-red-700');
+        toggleButton.classList.add('bg-green-600', 'hover:bg-green-700');
+        intervalInput.disabled = false;
+
+        statusMessage.innerHTML = 'Timer stopped. Ready to start again.';
+        statusMessage.className = 'text-center p-3 rounded-lg text-sm bg-gray-100 text-gray-800';
+    };
+
+    /** Toggles the timer state. */
+    const handleToggle = () => {
+        if (isRunning) {
+            stopTimer();
+        } else {
+            // Check if audio is loaded before starting
+            if (!reminderAudioUrl) {
+                // If the user clicks start before the audio is ready, try to load it again, but usually this button is disabled.
+                statusMessage.innerHTML = 'Please wait for the voice reminder to load.';
+                statusMessage.className = 'text-center p-3 rounded-lg text-sm bg-orange-100 text-orange-800';
+                return;
+            }
+            startTimer();
+        }
+    };
+
+    // Attach event listeners
+    toggleButton.addEventListener('click', handleToggle);
+
+    // Initial setup: Pre-generate the audio when the page loads
+    window.onload = () => {
+        // We will call the API here to load the audio one time
+        preGenerateAudio();
+    };
+
+</script>
+</body>
+</html>
+
